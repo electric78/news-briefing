@@ -40,6 +40,8 @@ TELEGRAM_CHAT_IDS = [
 
 QUERY = os.getenv("NEWS_QUERY", "한전")
 DISPLAY = int(os.getenv("NEWS_DISPLAY", "10"))            # 가져올 기사 수 (최대 100)
+# 제목·요약문에 이 중 하나라도 있어야 통과 (네이버 검색이 느슨하게 매칭하므로)
+KEYWORDS = [k.strip() for k in os.getenv("NEWS_KEYWORDS", "한전,한국전력").split(",") if k.strip()]
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:1.5b")
 MAX_BODY_CHARS = int(os.getenv("MAX_BODY_CHARS", "3000"))  # 초경량 모델 컨텍스트 보호
@@ -65,6 +67,7 @@ class Article:
     pub_date: str
     body: str = ""
     summary: str = ""
+    related: int = 0    # 하나로 묶인 비슷한 기사 수
 
 
 # ── 1. 네이버 뉴스 검색 ─────────────────────────────────────────────────
@@ -93,6 +96,13 @@ def search_news(query: str, display: int) -> list[Article]:
         )
         for it in resp.json().get("items", [])
     ]
+
+
+def is_relevant(article: Article) -> bool:
+    if not KEYWORDS:
+        return True
+    text = f"{article.title} {article.description}"
+    return any(k in text for k in KEYWORDS)
 
 
 # ── 2. 본문 크롤링 ──────────────────────────────────────────────────────
@@ -161,20 +171,29 @@ PROMPT_TEMPLATE = """다음 뉴스 기사를 한국어로 정확히 3줄로 요�
 3줄 요약:"""
 
 
-def summarize(article: Article) -> str:
+def summarize(article: Article, attempts: int = 3) -> str:
+    """초경량 모델이 한 줄로 몰아 쓰는 경우가 있어, 3줄이 나올 때까지 몇 번 재시도한다."""
     body = (article.body or article.description)[:MAX_BODY_CHARS]
-    resp = requests.post(
-        f"{OLLAMA_URL}/api/generate",
-        json={
-            "model": OLLAMA_MODEL,
-            "prompt": PROMPT_TEMPLATE.format(title=article.title, body=body),
-            "stream": False,
-            "options": {"temperature": 0.2, "num_ctx": 4096, "num_predict": 300},
-        },
-        timeout=180,
-    )
-    resp.raise_for_status()
-    return normalize_summary(resp.json().get("response", ""))
+    best = ""
+    for i in range(attempts):
+        resp = requests.post(
+            f"{OLLAMA_URL}/api/generate",
+            json={
+                "model": OLLAMA_MODEL,
+                "prompt": PROMPT_TEMPLATE.format(title=article.title, body=body),
+                "stream": False,
+                # 재시도 때는 온도를 올려 다른 출력이 나오게 한다
+                "options": {"temperature": 0.2 + 0.3 * i, "num_ctx": 4096, "num_predict": 300},
+            },
+            timeout=180,
+        )
+        resp.raise_for_status()
+        summary = normalize_summary(resp.json().get("response", ""))
+        if summary.count("\n") > best.count("\n") or not best:
+            best = summary
+        if best.count("\n") >= 2:  # 3줄 확보
+            break
+    return best
 
 
 def normalize_summary(raw: str) -> str:
@@ -201,6 +220,7 @@ def format_message(a: Article) -> str:
         f"<i>{when}</i>\n\n"
         f"{html.escape(a.summary)}\n\n"
         f'<a href="{html.escape(a.original_link, quote=True)}">원문 보기</a>'
+        + (f"  ·  📎 비슷한 기사 {a.related}건" if a.related else "")
     )
 
 
@@ -222,15 +242,133 @@ def send_telegram(text: str) -> None:
 
 
 # ── 중복 방지 ───────────────────────────────────────────────────────────
-def load_sent() -> list[str]:
-    if SENT_DB.exists():
-        return json.loads(SENT_DB.read_text(encoding="utf-8"))
-    return []
+# sent_articles.json = {"links": [...보낸 원문 URL], "titles": [...보낸 제목]}
+TITLE_SIMILARITY = float(os.getenv("TITLE_SIMILARITY", "0.3"))  # 0~1, 높을수록 덜 묶음
+TITLE_MEMORY = int(os.getenv("TITLE_MEMORY", "200"))            # 비교에 쓸 최근 제목 수
 
 
-def save_sent(sent: list[str]) -> None:
-    # 무한히 커지지 않게 최근 1000개만 유지 (추가 순서 = 시간 순)
-    SENT_DB.write_text(json.dumps(sent[-1000:], ensure_ascii=False), encoding="utf-8")
+def load_sent() -> dict[str, list[str]]:
+    if not SENT_DB.exists():
+        return {"links": [], "titles": []}
+    data = json.loads(SENT_DB.read_text(encoding="utf-8"))
+    if isinstance(data, list):  # 예전 형식(URL 목록) 호환
+        return {"links": data, "titles": []}
+    return {"links": data.get("links", []), "titles": data.get("titles", [])}
+
+
+def save_sent(sent: dict[str, list[str]]) -> None:
+    # 무한히 커지지 않게 최근 것만 유지 (추가 순서 = 시간 순)
+    data = {"links": sent["links"][-1000:], "titles": sent["titles"][-TITLE_MEMORY:]}
+    SENT_DB.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+
+def title_bigrams(title: str) -> set[str]:
+    """제목을 정규화해 글자 2-gram 집합으로 만든다.
+    [말머리], 기호, 공백과 검색 키워드(모든 기사에 공통이라 유사도를 부풀림)는 뺀다."""
+    t = re.sub(r"\[[^\]]*\]", "", title.lower())
+    t = re.sub(r"[^0-9a-z가-힣]", "", t)
+    for k in sorted(KEYWORDS, key=len, reverse=True):
+        t = t.replace(k.lower(), "")
+    return {t[i:i + 2] for i in range(len(t) - 1)}
+
+
+def is_similar(a: set[str], b: set[str]) -> bool:
+    """겹침 계수(교집합 / 작은 쪽 크기). 제목 길이 차이에 덜 민감하다."""
+    if len(a) < 4 or len(b) < 4:
+        return False
+    return len(a & b) / min(len(a), len(b)) >= TITLE_SIMILARITY
+
+
+def group_similar(articles: list[Article], sent_titles: list[str]) -> list[list[Article]]:
+    """제목이 비슷한 기사끼리 묶는다. 이전 실행에서 이미 보낸 제목과 비슷하면 버린다.
+    그룹 안 아무 기사와 비슷하면 같은 그룹 (A~B, B~C 이면 A·B·C 한 그룹)."""
+    sent_bgs = [title_bigrams(t) for t in sent_titles]
+    groups: list[list[Article]] = []
+    group_bgs: list[list[set[str]]] = []
+    skipped = 0
+    for a in articles:
+        bg = title_bigrams(a.title)
+        if any(is_similar(bg, s) for s in sent_bgs):
+            skipped += 1
+            continue
+        for g, gbs in zip(groups, group_bgs):
+            if any(is_similar(bg, x) for x in gbs):
+                g.append(a)
+                gbs.append(bg)
+                break
+        else:
+            groups.append([a])
+            group_bgs.append([bg])
+    if skipped:
+        log.info("이전에 보낸 기사와 비슷해 제외: %d건", skipped)
+    return groups
+
+
+# ── 공통 파이프라인 ─────────────────────────────────────────────────────
+def pub_ts(a: Article) -> float:
+    try:
+        return parsedate_to_datetime(a.pub_date).timestamp()
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def run_pipeline(articles: list[Article], dry_run: bool, resolve=None) -> None:
+    """키워드 필터 → 비슷한 제목 묶기 → 그룹마다 1건 크롤링·요약·전송.
+
+    resolve(article): 크롤링 전에 링크를 원문 URL로 바꿔야 할 때(구글) 쓰는 훅.
+    대표 기사가 링크 변환·본문 추출·요약에 실패하면 같은 그룹의 다음 기사로 넘어간다.
+    """
+    sent = load_sent()
+    sent_links = set(sent["links"])
+
+    relevant = [a for a in articles if is_relevant(a)]
+    fresh = [a for a in relevant if a.original_link not in sent_links]
+    groups = group_similar(fresh, sent["titles"])
+    log.info("검색 %d건 / 키워드 통과 %d건 / 신규 %d건 / 묶은 뒤 %d건",
+             len(articles), len(relevant), len(fresh), len(groups))
+
+    for g in groups:                        # 그룹 안에서 먼저 나온 기사(원 보도)부터 시도
+        g.sort(key=pub_ts)
+    groups.sort(key=lambda g: pub_ts(g[0]))  # 오래된 소식부터 보내서 채팅에서 시간순 정렬
+
+    for group in groups:
+        for a in group:
+            if resolve:
+                try:
+                    resolve(a)
+                except Exception as e:  # noqa: BLE001 — 링크 변환은 실패해도 다음 기사로
+                    log.warning("링크 변환 실패 %s: %s", a.title, e)
+                    continue
+            if a.original_link in sent_links:   # 변환해 보니 이미 보낸 기사 → 이 소식은 처리됨
+                break
+
+            a.body = crawl_body(a)
+            if not a.body and not a.description:
+                log.warning("본문 추출 실패: %s", a.title)
+                continue
+            try:
+                a.summary = summarize(a)
+            except requests.RequestException as e:
+                log.error("요약 실패 %s: %s", a.title, e)
+                continue
+            if not a.summary:
+                continue
+
+            a.related = len(group) - 1
+            msg = format_message(a)
+            if dry_run:
+                print(msg, "\n" + "-" * 60)
+            else:
+                send_telegram(msg)
+                # 그룹 전체를 보낸 것으로 기록 (구글 인코딩 링크는 변환 전이라 제외)
+                links = {x.original_link for x in group} | {a.original_link}
+                sent["links"].extend(l for l in links if "news.google.com" not in l)
+                sent["titles"].extend(x.title for x in group)
+                save_sent(sent)  # 소식마다 저장 → 중간에 죽어도 재전송 최소화
+            log.info("완료: %s (비슷한 기사 %d건 묶음)", a.title, a.related)
+            break
+        else:
+            log.warning("그룹 전체 처리 실패: %s", group[0].title)
 
 
 # ── 메인 ───────────────────────────────────────────────────────────────
@@ -250,33 +388,7 @@ def check_config() -> None:
 def main(dry_run: bool = False) -> None:
     if not dry_run:
         check_config()
-    sent = load_sent()
-    sent_set = set(sent)
-
-    articles = search_news(QUERY, DISPLAY)
-    new_articles = [a for a in articles if a.original_link not in sent_set]
-    log.info("검색 %d건 / 신규 %d건", len(articles), len(new_articles))
-
-    for a in reversed(new_articles):  # 오래된 것부터 보내서 채팅에서 시간순 정렬
-        a.body = crawl_body(a)
-        if not a.body:
-            log.warning("본문 추출 실패, 검색 요약문으로 대체: %s", a.title)
-        try:
-            a.summary = summarize(a)
-        except requests.RequestException as e:
-            log.error("요약 실패 %s: %s", a.title, e)
-            continue
-        if not a.summary:
-            a.summary = f"• {a.description}"
-
-        msg = format_message(a)
-        if dry_run:
-            print(msg, "\n" + "-" * 60)
-        else:
-            send_telegram(msg)
-            sent.append(a.original_link)
-            save_sent(sent)  # 기사마다 저장 → 중간에 죽어도 재전송 최소화
-        log.info("완료: %s", a.title)
+    run_pipeline(search_news(QUERY, DISPLAY), dry_run)
 
 
 if __name__ == "__main__":
