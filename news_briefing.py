@@ -45,7 +45,7 @@ KEYWORDS = [k.strip() for k in os.getenv("NEWS_KEYWORDS", "한전,한국전력")
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:1.5b")
 MAX_BODY_CHARS = int(os.getenv("MAX_BODY_CHARS", "3000"))  # 초경량 모델 컨텍스트 보호
-SENT_DB = Path(__file__).with_name("sent_articles.json")
+SENT_DB = Path(os.getenv("SENT_DB") or Path(__file__).with_name("sent_articles.json"))
 
 HEADERS = {
     "User-Agent": (

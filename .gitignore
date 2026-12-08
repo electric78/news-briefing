@@ -2,3 +2,5 @@
 sent_articles.json
 __pycache__/
 .venv/
+showcase/
+.vibe-showcase.json
